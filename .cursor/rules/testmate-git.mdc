@@ -1,0 +1,21 @@
+---
+description: TestMate Git identity, commit, and push conventions
+alwaysApply: true
+---
+
+# Git
+
+Use the existing Git username and email. Do not change Git identity, authentication, or hooks.
+
+- Commit and push only when the user asks.
+- Use a Conventional Commit message that states why the change exists.
+- Stage only relevant files. Review `git diff --cached` before committing.
+- Do not commit `.env`, `.venv`, credentials, browser storage state, or test artifacts.
+- Do not add `Co-authored-by: Cursor`, `Made-with: Cursor`, or other AI attribution trailers.
+- After committing, run `git log -1 --format=full`. Stop before pushing if the author or a co-author trailer is unexpected.
+- Do not force-push or rewrite history unless the user explicitly permits it.
+- Run the relevant tests before committing.
+
+```text
+feat: record browser steps so a failure can be replayed
+```

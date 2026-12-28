@@ -1,0 +1,26 @@
+---
+description: TestMate incremental development and learning conventions
+alwaysApply: true
+---
+
+# Development
+
+Work on one requested phase at a time. Do not start the next phase, and do not present unimplemented behaviour as working.
+
+- Explain the component, why its technology was chosen, how data moves, and how to test it before writing that component.
+- Keep model reasoning, browser execution, and outcome verification in separate modules.
+- Use Python type hints, PEP 8, structured logging, and explicit exception handling.
+- Read configuration from environment variables. Do not hardcode credentials, URLs, or limits.
+- Add a dependency only when the current phase uses it.
+- Prefer a concrete function over a new abstraction until a second caller needs it.
+- Write a test that checks real behaviour. Do not invent metrics, results, or success responses.
+
+```python
+# Bad: a stub that looks finished
+def verify_outcome(goal: str) -> bool:
+    return True
+
+# Good until verification exists
+def verify_outcome(goal: str) -> bool:
+    raise NotImplementedError("Outcome verification is not implemented yet.")
+```

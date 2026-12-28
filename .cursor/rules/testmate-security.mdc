@@ -1,0 +1,21 @@
+---
+description: TestMate authorised-testing and secret-handling rules
+alwaysApply: true
+---
+
+# Security
+
+TestMate may automate only environments the user has explicitly authorised for testing.
+
+- Never commit `.env` files, API keys, passwords, browser auth state, or generated artifacts.
+- Keep secrets and production data out of prompts, logs, screenshots, and fixtures.
+- Give each virtual user an isolated browser context.
+- Validate a model-proposed action against an allowlist before the browser runs it.
+- Set step, time, and navigation limits on every agent run.
+- Do not execute arbitrary model-generated code.
+- Require explicit approval before a destructive action such as deleting data.
+
+```text
+Bad prompt context: password=hunter2, cookie=session-token
+Good prompt context: target_url, visible role name, allowed action names
+```
