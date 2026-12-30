@@ -2,7 +2,7 @@
 
 TestMate is an AI-powered software testing platform being built for authorised testing of local, development, and staging environments. The long-term goal is an autonomous QA workflow: describe a scenario in natural language, let the system interact with a web application, check the business outcome independently, and produce a bug report that a person can reproduce.
 
-This repository is at **Phase 2: Browser Automation Engine**. The project layout, Python toolchain, environment-backed browser configuration, structured logging, asynchronous Playwright browser engine, isolated session management, reusable browser actions, secret-safe DOM observer, local synthetic demo app, visible demonstration script, and automated tests are in place. The AI model client, agent loop, FastAPI endpoints, dashboard, database, and background workers are not implemented yet.
+This repository is at **Phase 2 / 2.5: Browser Automation Engine (Hardened)**. The project layout, Python toolchain, environment-backed browser configuration, centralised privacy sanitisation, structured logging, concurrency-safe asynchronous Playwright browser engine, isolated session management, reusable browser actions, origin navigation guard, versioned secret-safe DOM observer, local synthetic demo app, visible demonstration script, and automated tests are in place. The AI model client, agent loop, FastAPI endpoints, dashboard, database, and background workers are not implemented yet.
 
 ## Problem
 
@@ -80,12 +80,15 @@ Testmate/
 │   │   │   ├── actions.py
 │   │   │   ├── engine.py
 │   │   │   ├── exceptions.py
+│   │   │   ├── navigation.py
+│   │   │   ├── observe_dom.js
 │   │   │   ├── observer.py
 │   │   │   └── sessions.py
 │   │   ├── core/
 │   │   │   ├── __init__.py
 │   │   │   ├── config.py
-│   │   │   └── logging_config.py
+│   │   │   ├── logging_config.py
+│   │   │   └── privacy.py
 │   │   ├── database/
 │   │   ├── llm/
 │   │   ├── models/
@@ -107,6 +110,7 @@ Testmate/
 │   │   ├── test_browser_observer.py
 │   │   ├── test_config.py
 │   │   ├── test_main.py
+│   │   ├── test_phase2_5_regressions.py
 │   │   └── test_playwright_smoke.py
 │   ├── .env.example
 │   ├── pytest.ini

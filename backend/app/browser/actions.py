@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
-from typing import Literal
-from urllib.parse import urlparse
+from typing import Any, Literal, TypeVar
 import uuid
 
 from playwright.async_api import (
@@ -22,47 +22,36 @@ from app.browser.exceptions import (
     ElementNotFoundError,
     StaleElementError,
 )
-from app.browser.observer import BrowserObserver
+from app.browser.navigation import is_url_allowed, validate_navigation_url
+from app.browser.observer import BrowserObserver, ElementRef
 from app.browser.sessions import BrowserSession
 from app.core.config import BrowserSettings, load_settings
 from app.core.logging_config import log_browser_event
+from app.core.privacy import sanitise_text, sanitise_url
 
 logger = logging.getLogger(__name__)
 
-Target = str | Locator | int
+T = TypeVar("T")
+Target = str | Locator | ElementRef
 WaitUntilState = Literal["commit", "domcontentloaded", "load", "networkidle"]
 ElementWaitState = Literal["attached", "detached", "hidden", "visible"]
 
-
-def is_url_allowed(url: str, allowed_origins: tuple[str, ...]) -> bool:
-    """Return True if `url` uses http(s) and matches an approved origin.
-
-    An origin configured without an explicit port (for example
-    `http://127.0.0.1`) allows any port on that scheme and host. An origin
-    with an explicit port (for example `http://localhost:3000`) allows only
-    that exact port.
-    """
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-        return False
-
-    target_scheme = parsed.scheme.lower()
-    target_host = parsed.hostname.lower()
-    target_port = parsed.port
-
-    for origin in allowed_origins:
-        allowed = urlparse(origin)
-        if not allowed.hostname:
-            continue
-        if allowed.scheme.lower() != target_scheme:
-            continue
-        if allowed.hostname.lower() != target_host:
-            continue
-        if allowed.port is not None and allowed.port != target_port:
-            continue
-        return True
-
-    return False
+_SAFE_LOGGED_KEYS = {
+    "Tab",
+    "Enter",
+    "Escape",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Backspace",
+    "Delete",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "Space",
+}
 
 
 class BrowserActions:
@@ -70,7 +59,7 @@ class BrowserActions:
 
     Prefer passing Playwright locators (such as `page.get_by_role(...)`),
     accessible Playwright selectors (such as `role=button[name="Login"]`), or
-    integer element IDs returned by `BrowserObserver.observe()`.
+    versioned `ElementRef` objects returned by `BrowserObserver.observe()`.
     """
 
     def __init__(
@@ -90,16 +79,18 @@ class BrowserActions:
         )
 
     def _resolve_locator(self, target: Target) -> tuple[Locator, bool]:
-        """Resolve a selector string, Locator, or observation ID.
-
-        Returns a `(locator, from_observation)` pair so error handling can
-        report `StaleElementError` when an observed element disappears.
-        """
+        """Resolve a selector string, Locator, or versioned ElementRef."""
         if isinstance(target, int):
+            raise StaleElementError(
+                "Unversioned integer element IDs are no longer accepted. "
+                "Use a versioned ElementRef from BrowserObserver.observe()."
+            )
+
+        if isinstance(target, ElementRef):
             if self._observer is None:
                 raise ValueError(
-                    "Cannot resolve an integer observation ID without attaching "
-                    "a BrowserObserver to BrowserActions."
+                    "Cannot resolve an ElementRef without attaching a "
+                    "BrowserObserver to BrowserActions."
                 )
             return self._observer.get_locator(target), True
 
@@ -109,13 +100,15 @@ class BrowserActions:
         return target, False
 
     def _describe_target(self, target: Target) -> str:
-        if isinstance(target, int):
-            return f"obs_id:{target}"
+        if isinstance(target, ElementRef):
+            return (
+                f"ref:v{target.observation_id}#{target.element_id}"
+            )
         if isinstance(target, str):
-            return target
+            return sanitise_text(target)
         return repr(target)
 
-    async def _handle_playwright_timeout(
+    async def _raise_timeout_error(
         self,
         *,
         action: str,
@@ -137,36 +130,20 @@ class BrowserActions:
                     f"Observed element {target_desc} is no longer present on "
                     "the page. Call observe() again."
                 )
-                log_browser_event(
-                    logger,
-                    logging.ERROR,
-                    session_id=self._session.session_id,
-                    action=action,
-                    status="failure",
-                    error=err_msg,
-                    details={"target": target_desc},
+                error_cls: type[Exception] = StaleElementError
+            else:
+                err_msg = (
+                    f"Element not found for target {target_desc!r} "
+                    f"within {timeout_ms}ms."
                 )
-                raise StaleElementError(err_msg) from exc
-
+                error_cls = ElementNotFoundError
+        else:
             err_msg = (
-                f"Element not found for target {target_desc!r} "
-                f"within {timeout_ms}ms."
+                f"Action {action!r} on target {target_desc!r} timed out "
+                f"after {timeout_ms}ms."
             )
-            log_browser_event(
-                logger,
-                logging.ERROR,
-                session_id=self._session.session_id,
-                action=action,
-                status="failure",
-                error=err_msg,
-                details={"target": target_desc},
-            )
-            raise ElementNotFoundError(err_msg) from exc
+            error_cls = BrowserActionTimeoutError
 
-        err_msg = (
-            f"Action {action!r} on target {target_desc!r} timed out "
-            f"after {timeout_ms}ms."
-        )
         log_browser_event(
             logger,
             logging.ERROR,
@@ -176,7 +153,117 @@ class BrowserActions:
             error=err_msg,
             details={"target": target_desc},
         )
-        raise BrowserActionTimeoutError(err_msg) from exc
+        raise error_cls(err_msg) from exc
+
+    async def _run_locator_action(
+        self,
+        action: str,
+        target: Target,
+        operation: Callable[[Locator, int], Awaitable[T]],
+        *,
+        timeout: int | None = None,
+        extra_details: dict[str, Any] | None = None,
+    ) -> T:
+        """Centralised session check, locator resolution, error mapping, and logging."""
+        self._session.ensure_open()
+        locator, from_obs = self._resolve_locator(target)
+        target_desc = self._describe_target(target)
+        timeout_ms = self._effective_timeout(timeout)
+
+        try:
+            result = await operation(locator, timeout_ms)
+        except PlaywrightTimeoutError as exc:
+            await self._raise_timeout_error(
+                action=action,
+                locator=locator,
+                from_observation=from_obs,
+                target_desc=target_desc,
+                timeout_ms=timeout_ms,
+                exc=exc,
+            )
+            raise AssertionError("unreachable") from exc
+
+        details: dict[str, Any] = {"target": target_desc}
+        if extra_details:
+            details.update(extra_details)
+
+        log_browser_event(
+            logger,
+            logging.INFO,
+            session_id=self._session.session_id,
+            action=action,
+            status="success",
+            details=details,
+        )
+        return result
+
+    async def _run_navigation_step(
+        self,
+        action: str,
+        operation: Callable[[int], Awaitable[Any]],
+        *,
+        timeout: int | None = None,
+        details: dict[str, Any] | None = None,
+        target_url: str | None = None,
+    ) -> None:
+        """Shared navigation error mapping, observer invalidation, and logging."""
+        self._session.ensure_open()
+        timeout_ms = (
+            timeout
+            if timeout is not None
+            else self._settings.navigation_timeout
+        )
+        safe_target = sanitise_url(target_url) if target_url else None
+        label = f" to {safe_target!r}" if safe_target else ""
+
+        try:
+            await operation(timeout_ms)
+        except PlaywrightTimeoutError as exc:
+            err_msg = f"Navigation ({action}){label} timed out after {timeout_ms}ms."
+            log_browser_event(
+                logger,
+                logging.ERROR,
+                session_id=self._session.session_id,
+                action=action,
+                status="failure",
+                error=err_msg,
+            )
+            raise BrowserActionTimeoutError(err_msg) from exc
+        except PlaywrightError as exc:
+            blocked_url = self._session.last_blocked_url
+            if blocked_url is not None or "ERR_BLOCKED_BY_CLIENT" in str(exc):
+                blocked = blocked_url or safe_target or "<disallowed-url>"
+                raise DisallowedOriginError(
+                    f"Navigation blocked by origin policy: {blocked!r}."
+                ) from exc
+            err_msg = f"Navigation ({action}){label} failed: {sanitise_text(str(exc))}"
+            log_browser_event(
+                logger,
+                logging.ERROR,
+                session_id=self._session.session_id,
+                action=action,
+                status="failure",
+                error=err_msg,
+            )
+            raise BrowserNavigationError(err_msg) from exc
+
+        if self._session.last_blocked_url is not None:
+            raise DisallowedOriginError(
+                "Navigation blocked by origin policy: "
+                f"{self._session.last_blocked_url!r}."
+            )
+
+        if self._observer is not None:
+            self._observer.invalidate()
+
+        log_browser_event(
+            logger,
+            logging.INFO,
+            session_id=self._session.session_id,
+            action=action,
+            status="success",
+            details=details,
+        )
 
     async def navigate(
         self,
@@ -186,92 +273,39 @@ class BrowserActions:
     ) -> None:
         """Navigate the session page to an explicitly approved URL."""
         self._session.ensure_open()
-
-        if not is_url_allowed(url, self._settings.allowed_test_origins):
-            err_msg = (
-                f"Refused to navigate to disallowed URL {url!r}. "
-                f"Allowed origins: {self._settings.allowed_test_origins}"
-            )
-            log_browser_event(
-                logger,
-                logging.WARNING,
-                session_id=self._session.session_id,
-                action="navigate",
-                status="blocked",
-                error=err_msg,
-            )
-            raise DisallowedOriginError(err_msg)
-
-        timeout_ms = (
-            timeout
-            if timeout is not None
-            else self._settings.navigation_timeout
-        )
-        try:
-            await self._session.page.goto(
-                url, wait_until=wait_until, timeout=timeout_ms
-            )
-        except PlaywrightTimeoutError as exc:
-            err_msg = f"Navigation to {url!r} timed out after {timeout_ms}ms."
-            log_browser_event(
-                logger,
-                logging.ERROR,
-                session_id=self._session.session_id,
-                action="navigate",
-                status="failure",
-                error=err_msg,
-            )
-            raise BrowserActionTimeoutError(err_msg) from exc
-        except PlaywrightError as exc:
-            err_msg = f"Navigation to {url!r} failed: {exc}"
-            log_browser_event(
-                logger,
-                logging.ERROR,
-                session_id=self._session.session_id,
-                action="navigate",
-                status="failure",
-                error=err_msg,
-            )
-            raise BrowserNavigationError(err_msg) from exc
-
-        if self._observer is not None:
-            self._observer.invalidate()
-
-        log_browser_event(
-            logger,
-            logging.INFO,
+        self._session.last_blocked_url = None
+        validate_navigation_url(
+            url,
+            self._settings.allowed_test_origins,
             session_id=self._session.session_id,
-            action="navigate",
-            status="success",
-            details={"url": url},
         )
+        safe_url = sanitise_url(url)
+
+        await self._run_navigation_step(
+            "navigate",
+            lambda t: self._session.page.goto(
+                url, wait_until=wait_until, timeout=t
+            ),
+            timeout=timeout,
+            details={"url": safe_url},
+            target_url=safe_url,
+        )
+
+        # Defence-in-depth check in case a client-side redirect changed origin.
+        final_url = self._session.page.url
+        if not is_url_allowed(final_url, self._settings.allowed_test_origins):
+            safe_final = sanitise_url(final_url)
+            raise DisallowedOriginError(
+                f"Navigation ended on disallowed URL {safe_final!r}."
+            )
 
     async def click(self, target: Target, timeout: int | None = None) -> None:
         """Click an element using Playwright auto-waiting."""
-        self._session.ensure_open()
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        timeout_ms = self._effective_timeout(timeout)
-
-        try:
-            await locator.click(timeout=timeout_ms)
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="click",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="click",
-            status="success",
-            details={"target": target_desc},
+        await self._run_locator_action(
+            "click",
+            target,
+            lambda loc, t: loc.click(timeout=t),
+            timeout=timeout,
         )
 
     async def fill(
@@ -283,31 +317,12 @@ class BrowserActions:
         timeout: int | None = None,
     ) -> None:
         """Fill an input or textarea without ever logging the raw value."""
-        self._session.ensure_open()
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        timeout_ms = self._effective_timeout(timeout)
-
-        try:
-            await locator.fill(value, timeout=timeout_ms)
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="fill",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="fill",
-            status="success",
-            details={
-                "target": target_desc,
+        await self._run_locator_action(
+            "fill",
+            target,
+            lambda loc, t: loc.fill(value, timeout=t),
+            timeout=timeout,
+            extra_details={
                 "sensitive": sensitive,
                 "value_length": len(value),
             },
@@ -315,30 +330,11 @@ class BrowserActions:
 
     async def clear(self, target: Target, timeout: int | None = None) -> None:
         """Clear an input or textarea field."""
-        self._session.ensure_open()
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        timeout_ms = self._effective_timeout(timeout)
-
-        try:
-            await locator.clear(timeout=timeout_ms)
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="clear",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="clear",
-            status="success",
-            details={"target": target_desc},
+        await self._run_locator_action(
+            "clear",
+            target,
+            lambda loc, t: loc.clear(timeout=t),
+            timeout=timeout,
         )
 
     async def select_option(
@@ -351,109 +347,54 @@ class BrowserActions:
         timeout: int | None = None,
     ) -> list[str]:
         """Select a dropdown option by value, visible label, or index."""
-        self._session.ensure_open()
-        provided = sum(item is not None for item in (value, label, index))
-        if provided != 1:
+        if sum(item is not None for item in (value, label, index)) != 1:
             raise ValueError(
                 "Provide exactly one of 'value', 'label', or 'index'."
             )
 
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        timeout_ms = self._effective_timeout(timeout)
-
-        try:
-            selected = await locator.select_option(
-                value=value, label=label, index=index, timeout=timeout_ms
-            )
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="select_option",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-            return []
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="select_option",
-            status="success",
-            details={"target": target_desc, "selected": selected},
+        selected = await self._run_locator_action(
+            "select_option",
+            target,
+            lambda loc, t: loc.select_option(
+                value=value, label=label, index=index, timeout=t
+            ),
+            timeout=timeout,
         )
         return selected
 
     async def check(self, target: Target, timeout: int | None = None) -> None:
         """Check a checkbox or radio input."""
-        self._session.ensure_open()
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        timeout_ms = self._effective_timeout(timeout)
-
-        try:
-            await locator.check(timeout=timeout_ms)
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="check",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="check",
-            status="success",
-            details={"target": target_desc},
+        await self._run_locator_action(
+            "check",
+            target,
+            lambda loc, t: loc.check(timeout=t),
+            timeout=timeout,
         )
 
     async def uncheck(self, target: Target, timeout: int | None = None) -> None:
         """Uncheck a checkbox input."""
-        self._session.ensure_open()
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        timeout_ms = self._effective_timeout(timeout)
-
-        try:
-            await locator.uncheck(timeout=timeout_ms)
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="uncheck",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="uncheck",
-            status="success",
-            details={"target": target_desc},
+        await self._run_locator_action(
+            "uncheck",
+            target,
+            lambda loc, t: loc.uncheck(timeout=t),
+            timeout=timeout,
         )
 
     async def press_key(
         self,
         key: str,
         target: Target | None = None,
+        *,
+        sensitive: bool = False,
         timeout: int | None = None,
     ) -> None:
-        """Press a keyboard key on a specific target element or active page."""
-        self._session.ensure_open()
-        timeout_ms = self._effective_timeout(timeout)
+        """Press a keyboard key while redacting potentially sensitive keystrokes."""
+        logged_key = (
+            key if (not sensitive and key in _SAFE_LOGGED_KEYS) else "<redacted>"
+        )
 
         if target is None:
+            self._session.ensure_open()
             await self._session.page.keyboard.press(key)
             log_browser_event(
                 logger,
@@ -461,31 +402,16 @@ class BrowserActions:
                 session_id=self._session.session_id,
                 action="press_key",
                 status="success",
-                details={"key": key},
+                details={"key_name": logged_key},
             )
             return
 
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        try:
-            await locator.press(key, timeout=timeout_ms)
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="press_key",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="press_key",
-            status="success",
-            details={"target": target_desc, "key": key},
+        await self._run_locator_action(
+            "press_key",
+            target,
+            lambda loc, t: loc.press(key, timeout=t),
+            timeout=timeout,
+            extra_details={"key_name": logged_key},
         )
 
     async def scroll(
@@ -496,33 +422,16 @@ class BrowserActions:
         timeout: int | None = None,
     ) -> None:
         """Scroll either to an element or by a mouse-wheel offset."""
-        self._session.ensure_open()
-
         if target is not None:
-            locator, from_obs = self._resolve_locator(target)
-            target_desc = self._describe_target(target)
-            timeout_ms = self._effective_timeout(timeout)
-            try:
-                await locator.scroll_into_view_if_needed(timeout=timeout_ms)
-            except PlaywrightTimeoutError as exc:
-                await self._handle_playwright_timeout(
-                    action="scroll",
-                    locator=locator,
-                    from_observation=from_obs,
-                    target_desc=target_desc,
-                    timeout_ms=timeout_ms,
-                    exc=exc,
-                )
-            log_browser_event(
-                logger,
-                logging.INFO,
-                session_id=self._session.session_id,
-                action="scroll",
-                status="success",
-                details={"target": target_desc},
+            await self._run_locator_action(
+                "scroll",
+                target,
+                lambda loc, t: loc.scroll_into_view_if_needed(timeout=t),
+                timeout=timeout,
             )
             return
 
+        self._session.ensure_open()
         await self._session.page.mouse.wheel(delta_x, delta_y)
         log_browser_event(
             logger,
@@ -535,66 +444,26 @@ class BrowserActions:
 
     async def hover(self, target: Target, timeout: int | None = None) -> None:
         """Move the mouse pointer over a target element."""
-        self._session.ensure_open()
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        timeout_ms = self._effective_timeout(timeout)
-
-        try:
-            await locator.hover(timeout=timeout_ms)
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="hover",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="hover",
-            status="success",
-            details={"target": target_desc},
+        await self._run_locator_action(
+            "hover",
+            target,
+            lambda loc, t: loc.hover(timeout=t),
+            timeout=timeout,
         )
 
     async def get_text(self, target: Target, timeout: int | None = None) -> str:
         """Read the visible text content of an element."""
-        self._session.ensure_open()
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        timeout_ms = self._effective_timeout(timeout)
-
-        try:
-            text = await locator.inner_text(timeout=timeout_ms)
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="get_text",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-            return ""
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="get_text",
-            status="success",
-            details={"target": target_desc, "length": len(text)},
+        return await self._run_locator_action(
+            "get_text",
+            target,
+            lambda loc, t: loc.inner_text(timeout=t),
+            timeout=timeout,
         )
-        return text
 
     async def get_url(self) -> str:
-        """Return the current page URL."""
+        """Return the sanitised current page URL (query/fragment stripped)."""
         self._session.ensure_open()
-        return self._session.page.url
+        return sanitise_url(self._session.page.url)
 
     async def get_title(self) -> str:
         """Return the current page title."""
@@ -608,30 +477,12 @@ class BrowserActions:
         timeout: int | None = None,
     ) -> None:
         """Wait for an element to reach a given Playwright visibility state."""
-        self._session.ensure_open()
-        locator, from_obs = self._resolve_locator(target)
-        target_desc = self._describe_target(target)
-        timeout_ms = self._effective_timeout(timeout)
-
-        try:
-            await locator.wait_for(state=state, timeout=timeout_ms)
-        except PlaywrightTimeoutError as exc:
-            await self._handle_playwright_timeout(
-                action="wait_for_element",
-                locator=locator,
-                from_observation=from_obs,
-                target_desc=target_desc,
-                timeout_ms=timeout_ms,
-                exc=exc,
-            )
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="wait_for_element",
-            status="success",
-            details={"target": target_desc, "state": state},
+        await self._run_locator_action(
+            "wait_for_element",
+            target,
+            lambda loc, t: loc.wait_for(state=state, timeout=t),
+            timeout=timeout,
+            extra_details={"state": state},
         )
 
     async def is_visible(
@@ -640,13 +491,16 @@ class BrowserActions:
         """Return True if the target element is currently visible."""
         self._session.ensure_open()
         locator, _ = self._resolve_locator(target)
-        timeout_ms = self._effective_timeout(timeout)
-        return await locator.is_visible(timeout=timeout_ms)
+        return await locator.is_visible(timeout=self._effective_timeout(timeout))
 
     async def take_screenshot(
         self, filename: str | None = None, full_page: bool = False
     ) -> Path:
-        """Save a PNG screenshot inside the configured screenshot directory."""
+        """Save a PNG screenshot inside the configured screenshot directory.
+
+        Note: screenshots capture rendered pixels, so avoid capturing screens
+        containing real credentials or personal data.
+        """
         self._session.ensure_open()
         screenshot_dir = self._settings.screenshot_directory.resolve()
         screenshot_dir.mkdir(parents=True, exist_ok=True)
@@ -673,7 +527,7 @@ class BrowserActions:
         output_path = (screenshot_dir / safe_name).resolve()
         if screenshot_dir not in output_path.parents:
             raise ValueError(
-                f"Screenshot path escapes configured directory: {output_path}"
+                f"Screenshot path escapes configured directory: {safe_name!r}"
             )
 
         await self._session.page.screenshot(
@@ -685,7 +539,7 @@ class BrowserActions:
             session_id=self._session.session_id,
             action="take_screenshot",
             status="success",
-            details={"path": str(output_path)},
+            details={"filename": safe_name},
         )
         return output_path
 
@@ -695,48 +549,13 @@ class BrowserActions:
         timeout: int | None = None,
     ) -> None:
         """Reload the current page."""
-        self._session.ensure_open()
-        timeout_ms = (
-            timeout
-            if timeout is not None
-            else self._settings.navigation_timeout
-        )
-        try:
-            await self._session.page.reload(
-                wait_until=wait_until, timeout=timeout_ms
-            )
-        except PlaywrightTimeoutError as exc:
-            err_msg = f"Page reload timed out after {timeout_ms}ms."
-            log_browser_event(
-                logger,
-                logging.ERROR,
-                session_id=self._session.session_id,
-                action="reload",
-                status="failure",
-                error=err_msg,
-            )
-            raise BrowserActionTimeoutError(err_msg) from exc
-        except PlaywrightError as exc:
-            err_msg = f"Page reload failed: {exc}"
-            log_browser_event(
-                logger,
-                logging.ERROR,
-                session_id=self._session.session_id,
-                action="reload",
-                status="failure",
-                error=err_msg,
-            )
-            raise BrowserNavigationError(err_msg) from exc
-
-        if self._observer is not None:
-            self._observer.invalidate()
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="reload",
-            status="success",
+        self._session.last_blocked_url = None
+        await self._run_navigation_step(
+            "reload",
+            lambda t: self._session.page.reload(
+                wait_until=wait_until, timeout=t
+            ),
+            timeout=timeout,
         )
 
     async def go_back(
@@ -745,34 +564,13 @@ class BrowserActions:
         timeout: int | None = None,
     ) -> None:
         """Navigate backwards in the session history stack."""
-        self._session.ensure_open()
-        timeout_ms = (
-            timeout
-            if timeout is not None
-            else self._settings.navigation_timeout
-        )
-        try:
-            await self._session.page.go_back(
-                wait_until=wait_until, timeout=timeout_ms
-            )
-        except PlaywrightTimeoutError as exc:
-            raise BrowserActionTimeoutError(
-                f"Navigating back timed out after {timeout_ms}ms."
-            ) from exc
-        except PlaywrightError as exc:
-            raise BrowserNavigationError(
-                f"Navigating back failed: {exc}"
-            ) from exc
-
-        if self._observer is not None:
-            self._observer.invalidate()
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="go_back",
-            status="success",
+        self._session.last_blocked_url = None
+        await self._run_navigation_step(
+            "go_back",
+            lambda t: self._session.page.go_back(
+                wait_until=wait_until, timeout=t
+            ),
+            timeout=timeout,
         )
 
     async def go_forward(
@@ -781,32 +579,11 @@ class BrowserActions:
         timeout: int | None = None,
     ) -> None:
         """Navigate forwards in the session history stack."""
-        self._session.ensure_open()
-        timeout_ms = (
-            timeout
-            if timeout is not None
-            else self._settings.navigation_timeout
-        )
-        try:
-            await self._session.page.go_forward(
-                wait_until=wait_until, timeout=timeout_ms
-            )
-        except PlaywrightTimeoutError as exc:
-            raise BrowserActionTimeoutError(
-                f"Navigating forward timed out after {timeout_ms}ms."
-            ) from exc
-        except PlaywrightError as exc:
-            raise BrowserNavigationError(
-                f"Navigating forward failed: {exc}"
-            ) from exc
-
-        if self._observer is not None:
-            self._observer.invalidate()
-
-        log_browser_event(
-            logger,
-            logging.INFO,
-            session_id=self._session.session_id,
-            action="go_forward",
-            status="success",
+        self._session.last_blocked_url = None
+        await self._run_navigation_step(
+            "go_forward",
+            lambda t: self._session.page.go_forward(
+                wait_until=wait_until, timeout=t
+            ),
+            timeout=timeout,
         )

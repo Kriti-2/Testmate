@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -65,20 +66,55 @@ def _parse_positive_int(name: str, raw_value: str | None, default: int) -> int:
     return parsed
 
 
+def _validate_and_normalise_origin(raw_origin: str) -> str:
+    cleaned = raw_origin.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        raise ConfigurationError(
+            f"Invalid origin in ALLOWED_TEST_ORIGINS: {cleaned!r}. "
+            "Origins must be in scheme://host[:port] format using http or https."
+        )
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigurationError(
+            "Origins in ALLOWED_TEST_ORIGINS must not include credentials."
+        )
+
+    if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+        raise ConfigurationError(
+            f"Invalid origin in ALLOWED_TEST_ORIGINS: {cleaned!r}. "
+            "Do not include paths, query parameters, or fragments."
+        )
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"Invalid port in ALLOWED_TEST_ORIGINS origin: {cleaned!r}."
+        ) from exc
+
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigurationError(
+            f"Port out of range in ALLOWED_TEST_ORIGINS origin: {cleaned!r}."
+        )
+
+    hostname = parsed.hostname.lower()
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+
+    return f"{scheme}://{hostname}:{port}" if port is not None else f"{scheme}://{hostname}"
+
+
 def _parse_origins(raw_value: str | None) -> tuple[str, ...]:
     if raw_value is None or raw_value.strip() == "":
         return DEFAULT_ALLOWED_ORIGINS
 
     origins: list[str] = []
     for item in raw_value.split(","):
-        cleaned = item.strip().rstrip("/")
-        if cleaned:
-            if not cleaned.startswith(("http://", "https://")):
-                raise ConfigurationError(
-                    f"Invalid origin in ALLOWED_TEST_ORIGINS: {cleaned!r}. "
-                    "Origins must start with http:// or https://."
-                )
-            origins.append(cleaned)
+        if item.strip():
+            origins.append(_validate_and_normalise_origin(item))
 
     if not origins:
         raise ConfigurationError(

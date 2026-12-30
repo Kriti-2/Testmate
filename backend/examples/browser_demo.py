@@ -1,4 +1,4 @@
-"""Visible Chromium demonstration for TestMate Phase 2.
+"""Visible Chromium demonstration for TestMate Phase 2 / 2.5.
 
 Run from the repository root on Windows:
     backend\\.venv\\Scripts\\python.exe backend\\examples\\browser_demo.py
@@ -17,7 +17,12 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.browser import BrowserActions, BrowserEngine, BrowserObserver
+from app.browser import (
+    BrowserActions,
+    BrowserEngine,
+    BrowserObserver,
+    ElementRef,
+)
 from app.core import configure_logging, load_settings
 from tests.fixtures.demo_server import run_demo_server
 
@@ -25,14 +30,20 @@ DEMO_EMAIL = "tester@example.com"
 DEMO_PASSWORD = "demo-pass-123"
 
 
-def _find_element_id(
+def _find_element_ref(
     observation: dict[str, object], *, role: str, name: str
-) -> int:
+) -> ElementRef:
     elements = observation["elements"]
     assert isinstance(elements, list)
     for element in elements:
         if element.get("role") == role and element.get("name") == name:
-            return int(element["id"])
+            ref_data = element["ref"]
+            assert isinstance(ref_data, dict)
+            return ElementRef(
+                session_id=str(ref_data["session_id"]),
+                observation_id=int(ref_data["observation_id"]),
+                element_id=int(ref_data["element_id"]),
+            )
     raise RuntimeError(
         f"Could not find observed element with role={role!r}, name={name!r}."
     )
@@ -66,20 +77,20 @@ async def run_demo() -> None:
             print("\n=== Structured Page Observation (Session A) ===")
             print(json.dumps(observation, indent=2))
 
-            email_id = _find_element_id(
+            email_ref = _find_element_ref(
                 observation, role="textbox", name="Email"
             )
-            password_id = _find_element_id(
+            password_ref = _find_element_ref(
                 observation, role="textbox", name="Password"
             )
-            login_id = _find_element_id(
+            login_ref = _find_element_ref(
                 observation, role="button", name="Login"
             )
 
-            # Sign in inside Session A using IDs produced by BrowserObserver.
-            await actions_a.fill(email_id, DEMO_EMAIL)
-            await actions_a.fill(password_id, DEMO_PASSWORD, sensitive=True)
-            await actions_a.click(login_id)
+            # Sign in inside Session A using versioned ElementRef objects.
+            await actions_a.fill(email_ref, DEMO_EMAIL)
+            await actions_a.fill(password_ref, DEMO_PASSWORD, sensitive=True)
+            await actions_a.click(login_ref)
             await actions_a.wait_for_element('[data-testid="welcome-text"]')
 
             session_a_title = await actions_a.get_title()

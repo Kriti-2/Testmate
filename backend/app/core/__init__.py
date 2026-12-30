@@ -1,4 +1,4 @@
-"""Core configuration and logging helpers for TestMate."""
+"""Core configuration, logging, and privacy helpers for TestMate."""
 
 from app.core.config import (
     BACKEND_DIR,
@@ -8,6 +8,7 @@ from app.core.config import (
     load_settings,
 )
 from app.core.logging_config import configure_logging, log_browser_event
+from app.core.privacy import sanitise_details, sanitise_text, sanitise_url
 
 __all__ = [
     "BACKEND_DIR",
@@ -17,4 +18,7 @@ __all__ = [
     "configure_logging",
     "load_settings",
     "log_browser_event",
+    "sanitise_details",
+    "sanitise_text",
+    "sanitise_url",
 ]

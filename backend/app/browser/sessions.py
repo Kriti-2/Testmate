@@ -23,8 +23,8 @@ def _utc_now_iso() -> str:
 class BrowserSession:
     """One isolated Playwright BrowserContext and its active Page.
 
-    Each session has independent cookies, localStorage, sessionStorage, and
-    cleanup lifecycle, even when sharing the same Chromium process.
+    Each session owns independent cookies, localStorage, sessionStorage, and
+    cleanup lifecycle while sharing the engine's Chromium process.
     """
 
     session_id: str
@@ -32,7 +32,32 @@ class BrowserSession:
     page: Page
     created_at: str = field(default_factory=_utc_now_iso)
     closed: bool = False
-    _on_close: Callable[[str], None] | None = field(default=None, repr=False)
+    last_blocked_url: str | None = None
+    _on_close: Callable[[BrowserSession], None] | None = field(
+        default=None, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        """Detect unexpected external page closures cleanly."""
+        self.page.on("close", self._handle_unexpected_page_close)
+
+    def _handle_unexpected_page_close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        log_browser_event(
+            logger,
+            logging.WARNING,
+            session_id=self.session_id,
+            action="page_closed_unexpectedly",
+            status="closed",
+        )
+        if self._on_close is not None:
+            self._on_close(self)
+
+    def record_blocked_url(self, safe_url: str) -> None:
+        """Store the most recent sanitised URL blocked by the origin guard."""
+        self.last_blocked_url = safe_url
 
     def ensure_open(self) -> None:
         """Raise SessionClosedError if this session or its page is closed."""
@@ -68,7 +93,7 @@ class BrowserSession:
             raise
         finally:
             if self._on_close is not None:
-                self._on_close(self.session_id)
+                self._on_close(self)
 
     async def __aenter__(self) -> BrowserSession:
         self.ensure_open()

@@ -1,6 +1,6 @@
 """Browser automation package built on asynchronous Playwright."""
 
-from app.browser.actions import BrowserActions, is_url_allowed
+from app.browser.actions import BrowserActions
 from app.browser.engine import BrowserEngine
 from app.browser.exceptions import (
     BrowserActionTimeoutError,
@@ -13,7 +13,8 @@ from app.browser.exceptions import (
     SessionClosedError,
     StaleElementError,
 )
-from app.browser.observer import BrowserObserver
+from app.browser.navigation import is_url_allowed, validate_navigation_url
+from app.browser.observer import BrowserObserver, ElementRef
 from app.browser.sessions import BrowserSession
 
 __all__ = [
@@ -27,8 +28,10 @@ __all__ = [
     "BrowserSession",
     "DisallowedOriginError",
     "ElementNotFoundError",
+    "ElementRef",
     "InvalidSessionError",
     "SessionClosedError",
     "StaleElementError",
     "is_url_allowed",
+    "validate_navigation_url",
 ]

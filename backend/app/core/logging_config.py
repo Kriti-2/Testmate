@@ -1,10 +1,11 @@
-"""Standard logging setup and structured event helper for TestMate."""
+"""Standard logging setup and structured, sanitised event helper."""
 
 from __future__ import annotations
 
 import logging
 from typing import Any
 
+from app.core.privacy import sanitise_details, sanitise_text
 
 LOG_FORMAT = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%S"
@@ -33,22 +34,17 @@ def log_browser_event(
     error: str | None = None,
     details: dict[str, Any] | None = None,
 ) -> None:
-    """Emit a consistent, secret-free structured browser log line.
-
-    Callers must never pass raw passwords, tokens, cookies, or sensitive values
-    inside `details` or `error`.
-    """
+    """Emit a consistent, privacy-safe structured browser log line."""
     parts = [
         f"session_id={session_id or 'none'}",
         f"action={action}",
         f"status={status}",
     ]
 
-    if details:
-        for key, value in details.items():
-            parts.append(f"{key}={value!r}")
+    for key, value in sanitise_details(details).items():
+        parts.append(f"{key}={value!r}")
 
     if error:
-        parts.append(f"error={error}")
+        parts.append(f"error={sanitise_text(error)}")
 
     logger.log(level, " | ".join(parts))
