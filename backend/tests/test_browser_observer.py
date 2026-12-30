@@ -1,0 +1,147 @@
+"""Tests for BrowserObserver structured DOM extraction and stale ID checks."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from app.browser import (
+    BrowserActions,
+    BrowserEngine,
+    BrowserObserver,
+    StaleElementError,
+)
+from app.core import BrowserSettings
+
+
+def _find_by_role_and_name(
+    observation: dict[str, object], *, role: str, name: str
+) -> dict[str, object]:
+    elements = observation["elements"]
+    assert isinstance(elements, list)
+    for item in elements:
+        if item["role"] == role and item["name"] == name:
+            return item
+    raise AssertionError(
+        f"Element role={role!r}, name={name!r} not found in {elements!r}"
+    )
+
+
+async def test_observe_returns_json_serialisable_structure_without_secrets(
+    browser_engine: BrowserEngine,
+    browser_settings: BrowserSettings,
+    demo_server_url: str,
+) -> None:
+    session = await browser_engine.create_session()
+    observer = BrowserObserver(session)
+    actions = BrowserActions(session, browser_settings, observer=observer)
+
+    await actions.navigate(f"{demo_server_url}/index.html")
+
+    # Fill a secret value before observing; observer must never extract it.
+    secret_password = "super-secret-do-not-expose"
+    await actions.fill('[data-testid="password-input"]', secret_password, sensitive=True)
+
+    observation = await observer.observe()
+    encoded = json.dumps(observation)
+    decoded = json.loads(encoded)
+
+    assert decoded["title"] == "TestMate Demo App"
+    assert decoded["url"].endswith("/index.html")
+    assert any(h["text"] == "TestMate Local Demo" for h in decoded["headings"])
+
+    # Secret password value and hidden CSRF token must never appear.
+    assert secret_password not in encoded
+    assert "synthetic-hidden-token" not in encoded
+
+    email = _find_by_role_and_name(decoded, role="textbox", name="Email")
+    password = _find_by_role_and_name(decoded, role="textbox", name="Password")
+    login_btn = _find_by_role_and_name(decoded, role="button", name="Login")
+    help_link = _find_by_role_and_name(decoded, role="link", name="Testing Help")
+
+    assert email["type"] == "email"
+    assert email["visible"] is True
+    assert email["enabled"] is True
+    assert password["type"] == "password"
+    assert login_btn["tag"] == "button"
+    assert help_link["tag"] == "a"
+
+
+async def test_observer_ids_drive_actions_and_capture_dynamic_elements(
+    browser_engine: BrowserEngine,
+    browser_settings: BrowserSettings,
+    demo_server_url: str,
+) -> None:
+    session = await browser_engine.create_session()
+    observer = BrowserObserver(session)
+    actions = BrowserActions(session, browser_settings, observer=observer)
+
+    await actions.navigate(f"{demo_server_url}/index.html")
+    login_obs = await observer.observe()
+
+    email_id = int(_find_by_role_and_name(login_obs, role="textbox", name="Email")["id"])
+    password_id = int(
+        _find_by_role_and_name(login_obs, role="textbox", name="Password")["id"]
+    )
+    login_id = int(_find_by_role_and_name(login_obs, role="button", name="Login")["id"])
+
+    await actions.fill(email_id, "tester@example.com")
+    await actions.fill(password_id, "demo-pass-123", sensitive=True)
+    await actions.click(login_id)
+    await actions.wait_for_element('[data-testid="welcome-text"]')
+
+    dash_obs = await observer.observe()
+    assert dash_obs["title"] == "TestMate Demo Dashboard"
+    assert dash_obs["observation_id"] > login_obs["observation_id"]
+
+    env_select = _find_by_role_and_name(
+        dash_obs, role="combobox", name="Target Environment"
+    )
+    alerts = _find_by_role_and_name(
+        dash_obs, role="checkbox", name="Enable failure alerts"
+    )
+    search = _find_by_role_and_name(
+        dash_obs, role="searchbox", name="Search Scenarios"
+    )
+    notes = _find_by_role_and_name(dash_obs, role="textbox", name="Run Notes")
+    disabled_btn = _find_by_role_and_name(
+        dash_obs, role="button", name="Disabled Action"
+    )
+
+    assert env_select["tag"] == "select"
+    assert alerts["checked"] is False
+    assert search["type"] == "search"
+    assert notes["tag"] == "textarea"
+    assert disabled_btn["enabled"] is False
+
+
+async def test_stale_observation_raises_error_after_navigation_or_invalidate(
+    browser_engine: BrowserEngine,
+    browser_settings: BrowserSettings,
+    demo_server_url: str,
+) -> None:
+    session = await browser_engine.create_session()
+    observer = BrowserObserver(session)
+    actions = BrowserActions(session, browser_settings, observer=observer)
+
+    await actions.navigate(f"{demo_server_url}/index.html")
+    obs = await observer.observe()
+    help_id = int(_find_by_role_and_name(obs, role="link", name="Testing Help")["id"])
+
+    # Navigate to another page via direct link click (without calling actions.navigate).
+    await session.page.get_by_role("link", name="Testing Help").click()
+    await actions.wait_for_element('role=heading[name="Testing Help"]')
+
+    with pytest.raises(StaleElementError, match="URL changed"):
+        observer.get_locator(help_id)
+
+    # Observe new page, then explicitly invalidate.
+    new_obs = await observer.observe()
+    back_link_id = int(
+        _find_by_role_and_name(new_obs, role="link", name="Back to Demo App")["id"]
+    )
+    observer.invalidate()
+
+    with pytest.raises(StaleElementError):
+        observer.get_locator(back_link_id)

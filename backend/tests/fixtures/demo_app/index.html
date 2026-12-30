@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TestMate Demo App</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="container">
+    <header class="page-header">
+      <h1>TestMate Local Demo</h1>
+      <p class="subtitle">Synthetic application for authorised local browser testing.</p>
+      <nav aria-label="Primary">
+        <a href="help.html">Testing Help</a>
+      </nav>
+    </header>
+
+    <section id="login-view" class="card" aria-label="Login Section">
+      <h2>Sign In</h2>
+      <p class="hint">
+        Synthetic test account: <code>tester@example.com</code> / <code>demo-pass-123</code>
+      </p>
+
+      <form id="login-form" novalidate>
+        <input type="hidden" name="csrf_token" value="synthetic-hidden-token">
+
+        <div class="field">
+          <label for="email">Email</label>
+          <input
+            id="email"
+            name="email"
+            type="email"
+            placeholder="tester@example.com"
+            autocomplete="off"
+            data-testid="email-input"
+          >
+        </div>
+
+        <div class="field">
+          <label for="password">Password</label>
+          <input
+            id="password"
+            name="password"
+            type="password"
+            placeholder="Enter demo password"
+            autocomplete="off"
+            data-testid="password-input"
+          >
+        </div>
+
+        <p id="login-error" class="error-banner" role="alert" hidden></p>
+
+        <div class="actions">
+          <button id="login-button" type="submit" data-testid="login-button">Login</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="dashboard-view" class="card" aria-label="Dashboard Section" hidden>
+      <div class="dashboard-header">
+        <div>
+          <h2>Dashboard</h2>
+          <p id="welcome-text" data-testid="welcome-text">Welcome back.</p>
+        </div>
+        <button id="logout-button" type="button" class="secondary" data-testid="logout-button">
+          Logout
+        </button>
+      </div>
+
+      <form id="task-form" novalidate>
+        <div class="field">
+          <label for="environment">Target Environment</label>
+          <select id="environment" name="environment" data-testid="environment-select">
+            <option value="local">Local</option>
+            <option value="development">Development</option>
+            <option value="staging">Staging</option>
+          </select>
+        </div>
+
+        <div class="field checkbox-field">
+          <input id="enable-alerts" name="enable_alerts" type="checkbox" data-testid="alerts-checkbox">
+          <label for="enable-alerts">Enable failure alerts</label>
+        </div>
+
+        <div class="field">
+          <label for="search-input">Search Scenarios</label>
+          <input
+            id="search-input"
+            name="search"
+            type="search"
+            placeholder="Search synthetic scenarios"
+            data-testid="search-input"
+          >
+        </div>
+
+        <div class="field">
+          <label for="notes">Run Notes</label>
+          <textarea
+            id="notes"
+            name="notes"
+            rows="3"
+            placeholder="Optional notes for this run"
+            data-testid="notes-textarea"
+          ></textarea>
+        </div>
+
+        <div class="actions">
+          <button id="submit-form-button" type="submit" data-testid="submit-form-button">
+            Submit Preferences
+          </button>
+          <button id="load-status-button" type="button" class="secondary" data-testid="load-status-button">
+            Load Status
+          </button>
+          <button id="disabled-action" type="button" disabled>
+            Disabled Action
+          </button>
+        </div>
+      </form>
+
+      <div id="form-result" class="result-banner" data-testid="form-result" hidden></div>
+
+      <div id="dynamic-status" class="status-banner" data-testid="dynamic-status" role="status" hidden>
+        Dynamic check completed: ready for verification.
+      </div>
+
+      <div class="hover-area">
+        <button id="hover-target" type="button" class="secondary" data-testid="hover-target">
+          Hover Info
+        </button>
+        <span id="hover-tooltip" class="tooltip" role="tooltip" hidden>
+          Isolated context tooltip active.
+        </span>
+      </div>
+    </section>
+
+    <section class="card spacer-card" aria-label="Activity Notes">
+      <h2>Scroll Section</h2>
+      <p>Synthetic footer content used for scrolling and viewport checks.</p>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
